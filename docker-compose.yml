@@ -22,6 +22,8 @@ volumes:
   # Volume données Logstash (queue persistante)
   logstash-data:
     driver: local
+  sftp-data:
+    driver: local
 
 services:
 
@@ -226,7 +228,8 @@ services:
       - ./pipeline/pipelines.yml:/usr/share/logstash/config/pipelines.yml:ro
       - ./pipeline/conf.d:/usr/share/logstash/pipeline:ro
       - logstash-data:/usr/share/logstash/data
-      - /var/log/energy/sftp:/var/log/energy/sftp:ro
+      #- /var/log/energy/sftp:/var/log/energy/sftp:ro
+      - sftp-data:/var/log/energy/sftp:ro
       # Accès au CA Elastic pour valider le TLS ES → Logstash
       - es-certs:/usr/share/logstash/config/certs:ro
     ports:

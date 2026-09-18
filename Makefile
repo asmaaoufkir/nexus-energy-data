@@ -4,7 +4,6 @@ ENV_FILE=.env
 PYTHON_VENV=.venv
 PYTHON_SCRIPT=simulation/simulateur.py
 
-
 # Indique à Make de charger le fichier .env s'il existe
 ifneq (,$(wildcard .env))
     include .env
@@ -56,7 +55,6 @@ filter {
       "
     }
   }
-  # On extrait le vrai timestamp du simulateur pour écraser le @timestamp de Logstash
   if [timestamp] {
     date {
       match => [ "timestamp", "ISO8601" ]
@@ -80,11 +78,6 @@ filter {
     }
   }
 
-  # Clé déterministe = même paire (dimension, timestamp) que la TSDS utilise
-  # nativement pour dédupliquer. Sert uniquement à la branche index classique.
-  # IMPORTANT : LogStash::Timestamp.getTime() retourne l'epoch en millisecondes
-  # (méthode Java Joda-Time, fiable en JRuby). C'est exactement la granularité
-  # que le TSDS utilise pour sa clé de déduplication (dimension, @timestamp en ms).
   ruby {
     code => "
       ts = event.get('@timestamp')
@@ -111,11 +104,18 @@ export CONFIG_IOT
 
 define CONFIG_SFTP
 input {
+#   file {
+#     path => "/var/log/energy/sftp/maintenance_*.csv"
+#     start_position => "beginning"
+#     sincedb_path => "/usr/share/logstash/data/sftp_sincedb"
+#     mode => "tail"
+#   }
+
   file {
     path => "/var/log/energy/sftp/maintenance_*.csv"
-    start_position => "beginning"
-    sincedb_path => "/usr/share/logstash/data/sftp_sincedb"
-    mode => "tail"
+    mode => "read"
+    file_completed_action => "delete"
+    sincedb_path => "/dev/null"
   }
 }
 
@@ -127,7 +127,6 @@ filter {
   }
   mutate {
     add_field => {
-      # type "logs" : événement discret, pas de série temporelle continue
       "[data_stream][type]"      => "logs"
       "[data_stream][dataset]"   => "energy.maintenance"
       "[data_stream][namespace]" => "default"
@@ -163,9 +162,6 @@ input {
 }
 
 output {
-  # ============================================================
-  # BRANCHE 1 : data stream (TSDS pour iot, classique pour maintenance)
-  # ============================================================
   if [data_stream][type] {
     elasticsearch {
       hosts => ["$${ELASTIC_INETRNE_URL}"]
@@ -176,11 +172,6 @@ output {
 
       action => "create"
       data_stream => "true"
-      # Valeur de repli obligatoire (littéral requis par le plugin,
-      # pas d'interpolation dynamique possible ici). Sans effet réel :
-      # le champ [data_stream][type] déjà présent sur l'événement
-      # (positionné par les filtres d'input) prend toujours le dessus
-      # via l'auto-routing du plugin.
       data_stream_type => "logs"
       data_stream_dataset => "%{[data_stream][dataset]}"
       data_stream_namespace => "%{[data_stream][namespace]}"
@@ -188,9 +179,6 @@ output {
     }
   }
 
-  # ============================================================
-  # BRANCHE 2 : index classique — écriture DUPLIQUÉE, pour le benchmark
-  # ============================================================
   if [data_stream][dataset] == "energy.iot" {
     elasticsearch {
       hosts => ["$${ELASTIC_INETRNE_URL}"]
@@ -223,46 +211,82 @@ output {
 endef
 export CONFIG_OUTPUT
 
+.PHONY: help setup up status stop clean test-load init-es-template init-downsampling init-kibana-dataviews init-kibana-user pipelines reset-benchmark benchmark-stats force-downsample short-link list-indices disk-usage
 
-.PHONY: help setup start stop status clean test-load init-es-template init-kibana-dataviews init-kibana-user pipelines
+clean-csvs:
+	@echo "[CLEAN-CSV] Suppression des anciens fichiers CSV de simulation (>= MAX_CSV_FILES)"
+	@rm -f /var/log/energy/sftp/maintenance_*.csv 2>/dev/null || true
+	@echo "[CLEAN-CSV] Terminé. Fichiers conservés : $(find /var/log/energy/sftp -name "maintenance_*.csv" | wc -l)"
+
 help:
 	@echo "Commandes disponibles pour le projet $(PROJECT_NAME) :"
-	@echo "  make pipelines             - Crée automatiquement l'arborescence et écrit tous les fichiers ETL"
-	@echo "  make setup                 - Initialise l'environnement virtuel Python et les répertoires"
+	@echo "  make short-link            - Crée un lien symbolique ~/nexus-energy-data vers ce projet"
+	@echo "  make pipelines             - Crée l'arborescence et écrit tous les fichiers ETL"
+	@echo "  make setup                 - Initialise l'environnement virtuel Python et répertoires"
 	@echo "  make up                    - Lance l'infrastructure Docker (ES, Kafka, Logstash)"
-	@echo "  make init-es-template      - Injecte la politique ILM 24h et les templates d'index TSDS/classiques Elastic 8.x"
-	@echo "  make init-downsampling     - Configure le downsampling sur le data stream TSDS energy-iot"
-	@echo "                               (à lancer APRÈS un premier 'make test-load', une fois le data stream créé)"
-	@echo "  make init-kibana-dataviews - Crée les data views Kibana pour les deux data streams énergie"
-	@echo "  make init-kibana-user      - Initialise le mot de passe de l'utilisateur système Kibana"
-	@echo "  make test-load             - Démarre le script de génération/simulation multi-sources"
-	@echo "  make status                - Vérifie la santé de l'écosystème"
-	@echo "  make stop                  - Arrête l'infrastructure"
-	@echo "  make clean                 - Supprime les conteneurs et purge les caches locaux"
-	@echo "  make reset-benchmark       - Réinitialise les index pour un benchmark propre (supprime tout)"
-	@echo "  make benchmark-stats       - Génère le tableau comparatif TSDS vs Classique via le script Python"
-	@echo "  make force-downsample      - Force l'exécution immédiate du downsampling sur le backing index TSDS"
+	@echo "  make init-es-template      - Injecte la politique ILM et templates TSDS/classiques"
+	@echo "  make init-downsampling     - Configure le downsampling sur le data stream TSDS"
+	@echo "  make init-kibana-dataviews - Crée les data views Kibana"
+	@echo "  make init-kibana-user      - Initialise le mot de passe de kibana_system"
+	@echo "  make test-load             - Démarre la simulation multi-sources"
+	@echo "  make list-indices          - Liste tous les Data Streams, Backing Indices, Downsampled & Classiques"
+	@echo "  make disk-usage            - Diagnostic de la consommation disque (ES, Docker, CSV locaux)"
+	@echo "  make benchmark-stats       - Génère le tableau comparatif TSDS vs Classique"
+	@echo "  make force-downsample      - Force l'exécution immédiate du downsampling"
+	@echo "  make status                - Vérifie la santé des conteneurs et fichiers"
+	@echo "  make stop                  - Arrête l'infrastructure Docker"
+	@echo "  make clean                 - Supprime conteneurs, volumes et venv"
+	@echo "  make clean-csvs            - Supprime les fichiers CSV de simulation"
 
+short-link:
+	@echo "[SHORT-LINK] Configuration du prompt court..."
+	@ln -sfn "$(CURDIR)" ~/nexus-energy-data
+	@grep -q "export PS1=" ~/.bashrc || echo "export PS1='\u@\h:\W\$$ '" >> ~/.bashrc
+	@echo "[OK] Application immédiate du prompt court !"
+	@exec bash -i
 
+list-indices:
+	@echo "============================================================"
+	@echo "📊 1. DATA STREAMS ACTIFS"
+	@echo "============================================================"
+	@-curl -sk -u "$(ELASTIC_USER):$(ELASTIC_PASSWORD)" "$(ELASTIC_URL)/_cat/data_stream?v"
+	@echo "\n============================================================"
+	@echo "📚 2. INDICES ELASTICSEARCH (Classiques, TSDS Backing & Downsampled)"
+	@echo "============================================================"
+	@-curl -sk -u "$(ELASTIC_USER):$(ELASTIC_PASSWORD)" "$(ELASTIC_URL)/_cat/indices/*energy*,downsampled-*,.ds-*?v&h=health,status,index,docs.count,store.size&s=index"
+
+disk-usage:
+	@echo "============================================================"
+	@echo "💽 1. ESPACE DISQUE UTILISÉ PAR INDEX ELASTICSEARCH (Trie par taille)"
+	@echo "============================================================"
+	@-curl -sk -u "$(ELASTIC_USER):$(ELASTIC_PASSWORD)" "$(ELASTIC_URL)/_cat/indices/*energy*,downsampled-*,.ds-*?v&h=index,docs.count,store.size,pri.store.size&s=store.size:desc"
+	@echo "\n============================================================"
+	@echo "🐋 2. CONSOMMATION DU DISQUE PAR DOCKER"
+	@echo "============================================================"
+	@docker system df
+	@echo "\n============================================================"
+	@echo "📁 3. TAILLE DES VOLUMES LOCAUX (Fichiers SFTP / Simulation)"
+	@echo "============================================================"
+	@du -sh /var/log/energy/sftp 2>/dev/null || true
+	@du -sh simulation/ 2>/dev/null || true
+	@echo "\n============================================================"
+	@echo "💻 4. ESPACE DISQUE GLOBAL RETAIN PAR LE SYSTÈME"
+	@echo "============================================================"
+	@df -h /
 
 pipelines:
 	@echo "[pipelines] Création de l'arborescence des dossiers..."
 	mkdir -p pipeline/conf.d
 	mkdir -p simulation
-	
 	@echo "[pipelines] Écriture de pipeline/pipelines.yml..."
 	@echo "$$CONFIG_PIPELINES" > pipeline/pipelines.yml
-	
 	@echo "[pipelines] Écriture de pipeline/conf.d/01-input-iot.conf..."
 	@echo "$$CONFIG_IOT" > pipeline/conf.d/01-input-iot.conf
-	
 	@echo "[pipelines] Écriture de pipeline/conf.d/02-input-sftp.conf..."
 	@echo "$$CONFIG_SFTP" > pipeline/conf.d/02-input-sftp.conf
-	
 	@echo "[pipelines] Écriture de pipeline/conf.d/99-output-elastic.conf..."
 	@echo "$$CONFIG_OUTPUT" > pipeline/conf.d/99-output-elastic.conf
-	
-	@echo "[pipelines] Architecture de pipelines initialisée avec une indentation parfaite !"
+	@echo "[pipelines] Architecture de pipelines initialisée avec succès !"
 
 setup:
 	@echo "[INIT] Création des dossiers locaux de stockage..."
@@ -271,14 +295,14 @@ setup:
 	@echo "[INIT] Initialisation de l'environnement virtuel Python..."
 	python3 -m venv $(PYTHON_VENV)
 	@echo "[INIT] Installation des dépendances Python..."
-	$(PYTHON_VENV)/bin/pip install kafka-python
+	$(PYTHON_VENV)/bin/pip install kafka-python python-dotenv
 	@echo "[INIT] Environnement prêt."
 
 up:
 	@echo "[DOCKER] Lancement des services en arrière-plan..."
 	docker compose up -d
 	@echo "[DOCKER] En attente de l'activation d'Elasticsearch..."
-	docker compose ps --format "{{.Name}}\t{{.State}}" 
+	docker compose ps --format "{{.Name}}\t{{.State}}"
 
 init-es-template:
 	@echo "[ELASTIC] Création de la politique ILM (Rollover quotidien 24h)..."
@@ -318,13 +342,12 @@ init-downsampling:
 		-d '{"data_retention":"90d","downsampling":[{"after":"1d","fixed_interval":"10m"},{"after":"30d","fixed_interval":"1h"}]}'
 	@echo "\n[ELASTIC] Downsampling configuré : 10m après 1j, 1h après 30j (rétention totale 90j)."
 
-init-kibana-user: ## Initialise le mot de passe de l'utilisateur système kibana_system
+init-kibana-user:
 	@echo "🔑 Configuration du mot de passe pour kibana_system..."
 	@curl -u $(ELASTIC_USER):$(ELASTIC_PASSWORD) -k -X POST "$(ELASTIC_URL)/_security/user/kibana_system/_password" \
 		-H "Content-Type: application/json" \
 		-d '{"password":"$(KIBANA_PASSWORD)"}'
 	@echo "\n✅ Mot de passe mis à jour avec succès dans Elasticsearch."
-	@echo "⚠️  N'oublie pas de mettre à jour ELASTICSEARCH_PASSWORD=$(KIBANA_PASSWORD) dans ton docker-compose !"
 
 init-kibana-dataviews:
 	@echo "[KIBANA] Création des data views Kibana pour les data streams énergie..."
@@ -339,7 +362,9 @@ test-load:
 		echo "[PYTHON] Module 'python-dotenv' manquant. Installation automatique..." && \
 		$(PYTHON_VENV)/bin/pip install python-dotenv \
 	)
-	@echo "[PYTHON] Activation du simulateur de données Haute performance (20Go-50Go stress-test)..."
+	@echo "[PYTHON] Nettoyage des anciens CSV de simulation..."
+	@rm -f /var/log/energy/sftp/maintenance_*.csv || true
+	@echo "[PYTHON] Activation du simulateur de données Haute performance..."
 	@$(PYTHON_VENV)/bin/python3 $(PYTHON_SCRIPT)
 
 status:
@@ -363,19 +388,13 @@ reset-benchmark:
 	@-curl -k -u "$(ELASTIC_USER):$(ELASTIC_PASSWORD)" -X DELETE "$(ELASTIC_URL)/logs-energy-maintenance-classic"
 	@-curl -k -u "$(ELASTIC_USER):$(ELASTIC_PASSWORD)" -X DELETE "$(ELASTIC_URL)/_data_stream/logs-energy.maintenance-default"
 	@-curl -k -u "$(ELASTIC_USER):$(ELASTIC_PASSWORD)" -X DELETE "$(ELASTIC_URL)/_data_stream/metrics-energy.iot-default"
-	@echo "[RESET] Index supprimés. Redémarrage de Logstash..."
-	#@docker restart nexus-logstash
-	@echo "[RESET] Attente du démarrage de Logstash..."
-	#@sleep 10
-	@echo "[RESET] Benchmark prêt. Lancez 'make test-load' pour démarrer la simulation."
+	@echo "[RESET] Benchmark réinitialisé. Lancez 'make test-load' pour redémarrer."
 
-benchmark-stats: ## Génère le tableau comparatif TSDS vs Classique via le script Python
+benchmark-stats:
 	@echo "[BENCHMARK] Récupération des métriques d'indexation depuis Elasticsearch..."
 	@curl -s -k -u "$(ELASTIC_USER):$(ELASTIC_PASSWORD)" "$(ELASTIC_URL)/_stats?expand_wildcards=all" | python3 generate_bilan.py
 
-  .PHONY: force-downsample
-
-force-downsample: ## Force le Downsampling immédiat sur le backing index TSDS
+force-downsample:
 	@echo "[ELASTIC] Détection du backing index TSDS..."
 	@BACKING_INDEX=$$(curl -sk -u "$(ELASTIC_USER):$(ELASTIC_PASSWORD)" "$(ELASTIC_URL)/_cat/indices/.ds-metrics-energy.iot-default*?h=index" | head -n 1 | tr -d '\r') ; \
 	if [ -z "$$BACKING_INDEX" ]; then \

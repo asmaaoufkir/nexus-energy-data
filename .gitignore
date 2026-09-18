@@ -5,3 +5,4 @@ Docs/
 .venv
 certs/
 .kilo/
+check_counts.sh

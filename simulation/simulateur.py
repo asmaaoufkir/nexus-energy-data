@@ -1,4 +1,5 @@
 import csv
+import glob
 import json
 import os
 import random
@@ -21,6 +22,23 @@ CSV_OUTPUT_DIR = os.getenv("CSV_OUTPUT_DIR", "/var/log/energy/sftp")
 
 # Création du dossier cible si inexistant
 os.makedirs(CSV_OUTPUT_DIR, exist_ok=True)
+
+MAX_CSV_FILES = 10  # Nombre maximum de fichiers CSV conservés
+
+
+def cleanup_old_csvs():
+    """Supprime les anciens fichiers CSV au-delà de la limite (prévention saturation disque)"""
+    files = sorted(
+        glob.glob(os.path.join(CSV_OUTPUT_DIR, "maintenance_*.csv")),
+        key=os.path.getmtime,
+        reverse=True,
+    )
+    for f in files[MAX_CSV_FILES:]:
+        try:
+            os.remove(f)
+            print(f"[Cleanup] Supprimé l'ancien CSV : {f}")
+        except OSError as e:
+            print(f"[Cleanup] Erreur lors de la suppression de {f}: {e}")
 
 
 def simulate_kafka_iot_stream():
@@ -70,7 +88,8 @@ def simulate_kafka_iot_stream():
                 f"[Python IoT] {total_sent} messages injectés | Débit moyen: {int(total_sent / elapsed)} msg/sec"
             )
 
-            time.sleep(0.01)
+            # Pause raisonnable de 1 seconde au lieu de 0.01s
+            time.sleep(1.0)
 
     except KeyboardInterrupt:
         producer.flush()
@@ -97,7 +116,9 @@ def simulate_sftp_csv_batch():
             CSV_OUTPUT_DIR, f"maintenance_{timestamp_str}.csv"
         )
 
-        lignes_count = random.randint(10000, 50000)
+        #lignes_count = random.randint(10000, 50000)
+        # Réduire de 10 000-50 000 lignes à 100-500 lignes
+        lignes_count = random.randint(100, 500)
 
         with open(file_path, mode="w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f, delimiter=";")
@@ -116,7 +137,8 @@ def simulate_sftp_csv_batch():
             writer.writerows(rows)
 
         print(f"[Python SFTP] Généré : {file_path} ({lignes_count} lignes)")
-        time.sleep(2)
+        cleanup_old_csvs()
+        time.sleep(30)
 
 
 if __name__ == "__main__":
