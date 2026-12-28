@@ -5,4 +5,19 @@ Docs/
 .venv
 certs/
 .kilo/
-check_counts.sh
+
+# Secrets : ne jamais versionner
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+certs/
+certs_back*/
+tokens/
+# Fichiers temporaires
+*.swp
+*.log
+*_back

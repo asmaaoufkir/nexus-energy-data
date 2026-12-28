@@ -3,7 +3,7 @@
 
 ELASTIC_URL="https://localhost:9200"
 ELASTIC_USER="elastic"
-ELASTIC_PASSWORD="ShellSeniorSecretKey2026"
+ELASTIC_PASSWORD="${ELASTIC_PASSWORD:?Definir ELASTIC_PASSWORD (voir .env.example)}"
 
 echo "=== Vérification des compteurs de documents ==="
 echo ""
